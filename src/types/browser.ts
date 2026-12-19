@@ -2,7 +2,7 @@ export type BrowserStatus = 'online' | 'opening' | 'error';
 
 export type ServerState = 'checking' | 'online' | 'offline';
 
-export type NavSection = 'central' | 'controles' | 'logs';
+export type NavSection = 'central' | 'controles' | 'agente' | 'logs';
 
 export type LogLevel = 'INFO' | 'ERROR' | 'WARN';
 
@@ -46,4 +46,39 @@ export interface ToastItem {
 export interface ApiResult<T> {
   data: T;
   status: number;
+}
+
+
+export interface AgentKeySlot {
+  slot: number;
+  configured: boolean;
+  masked: string | null;
+}
+
+export interface AgentKeysStatus {
+  slots: AgentKeySlot[];
+  envFallbackConfigured: boolean;
+  notice: string;
+}
+
+export interface AgentStatus {
+  configured: boolean;
+  model: string;
+  message: string;
+  running: boolean;
+  keys: AgentKeysStatus;
+}
+
+export interface AgentAction {
+  tool: string;
+  args: Record<string, unknown>;
+  result: unknown;
+}
+
+export interface AgentReply {
+  status: string;
+  mode?: string;
+  reply: string;
+  actions: AgentAction[];
+  pending?: { id: string; description: string };
 }
