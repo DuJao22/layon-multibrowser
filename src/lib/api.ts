@@ -1,4 +1,7 @@
 import type {
+  AgentKeysStatus,
+  AgentReply,
+  AgentStatus,
   BrowserSession,
   BrowserStatus,
   LogEntry,
@@ -434,4 +437,106 @@ export async function fetchLogs(): Promise<LogEntry[]> {
   return rawList
     .map((item, idx) => normalizeLog(item, idx))
     .filter((item): item is LogEntry => item !== null);
+}
+
+
+function normalizeKeys(raw: unknown): AgentKeysStatus {
+  const data = isRecord(raw) ? raw : {};
+  const rawSlots = Array.isArray(data.slots) ? data.slots : [];
+  const slots = [1, 2].map((slot) => {
+    const item = rawSlots.find((x) => isRecord(x) && toNumber(x.slot) === slot);
+    const rec = isRecord(item) ? item : {};
+    return {
+      slot,
+      configured: rec.configured === true,
+      masked: toStringOrEmpty(rec.masked) || null,
+    };
+  });
+  return {
+    slots,
+    envFallbackConfigured: data.env_fallback_configured === true,
+    notice: toStringOrEmpty(data.notice),
+  };
+}
+
+export async function fetchAgentStatus(): Promise<AgentStatus> {
+  const data = await requestJson<unknown>('/api/agent/status');
+  const rec = isRecord(data) ? data : {};
+  return {
+    configured: rec.configured === true,
+    model: toStringOrEmpty(rec.model),
+    message: toStringOrEmpty(rec.message),
+    running: rec.running === true,
+    keys: normalizeKeys(rec.keys),
+  };
+}
+
+export async function saveAgentKey(
+  slot: number,
+  key: string,
+): Promise<{ message: string; keys: AgentKeysStatus }> {
+  const data = await requestJson<unknown>('/api/agent/keys', {
+    method: 'POST',
+    body: JSON.stringify({ slot, key }),
+  });
+  const rec = isRecord(data) ? data : {};
+  return { message: toStringOrEmpty(rec.message), keys: normalizeKeys(rec.keys) };
+}
+
+export async function testAgentKey(
+  slot: number,
+  key?: string,
+): Promise<{ ok: boolean; message: string }> {
+  const data = await requestJson<unknown>('/api/agent/keys/test', {
+    method: 'POST',
+    body: JSON.stringify(key ? { slot, key } : { slot }),
+  });
+  const rec = isRecord(data) ? data : {};
+  return { ok: rec.ok === true, message: toStringOrEmpty(rec.message) };
+}
+
+export async function removeAgentKey(slot: number): Promise<AgentKeysStatus> {
+  const data = await requestJson<unknown>(`/api/agent/keys/${slot}`, {
+    method: 'DELETE',
+  });
+  const rec = isRecord(data) ? data : {};
+  return normalizeKeys(rec.keys);
+}
+
+function normalizeAgentReply(raw: unknown): AgentReply {
+  const rec = isRecord(raw) ? raw : {};
+  const rawActions = Array.isArray(rec.actions) ? rec.actions : [];
+  const actions = rawActions
+    .filter(isRecord)
+    .map((a) => ({
+      tool: toStringOrEmpty(a.tool),
+      args: isRecord(a.args) ? a.args : {},
+      result: a.result,
+    }));
+  const pending = isRecord(rec.pending)
+    ? { id: toStringOrEmpty(rec.pending.id), description: toStringOrEmpty(rec.pending.description) }
+    : undefined;
+  return {
+    status: toStringOrEmpty(rec.status) || 'ok',
+    mode: toStringOrEmpty(rec.mode) || undefined,
+    reply: toStringOrEmpty(rec.reply),
+    actions,
+    pending: pending?.id ? pending : undefined,
+  };
+}
+
+export async function sendAgentCommand(command: string): Promise<AgentReply> {
+  const data = await requestJson<unknown>('/api/agent/command', {
+    method: 'POST',
+    body: JSON.stringify({ command }),
+  });
+  return normalizeAgentReply(data);
+}
+
+export async function confirmAgentAction(pendingId: string): Promise<AgentReply> {
+  const data = await requestJson<unknown>('/api/agent/confirm', {
+    method: 'POST',
+    body: JSON.stringify({ pending_id: pendingId }),
+  });
+  return normalizeAgentReply(data);
 }
