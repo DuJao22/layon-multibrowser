@@ -5,7 +5,7 @@ import {
   confirmAgentAction,
   fetchAgentStatus,
   removeAgentKey,
-  saveAgentKey,
+  saveAgentKeys,
   sendAgentCommand,
   testAgentKey,
 } from '../lib/api';
@@ -38,6 +38,8 @@ export function AgentPanel({ onAfterCommand, onNotify }: AgentPanelProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keyInputs, setKeyInputs] = useState<Record<number, string>>({ 1: '', 2: '' });
   const [keyBusy, setKeyBusy] = useState<Record<number, string>>({});
+  const [saveResult, setSaveResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [savingKeys, setSavingKeys] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   const refreshStatus = useCallback(async () => {
@@ -99,22 +101,33 @@ export function AgentPanel({ onAfterCommand, onNotify }: AgentPanelProps) {
     }
   };
 
-  const handleSaveKey = async (slot: number) => {
-    const key = keyInputs[slot].trim();
-    if (!key) {
-      onNotify('error', `Cole a Chave ${slot}`, 'O campo está vazio.');
+  const handleSaveKeys = async () => {
+    const filled = [1, 2].filter((slot) => keyInputs[slot].trim());
+    if (filled.length === 0) {
+      setSaveResult({ ok: false, text: 'Cole pelo menos uma chave antes de salvar.' });
       return;
     }
-    setKeyBusy((prev) => ({ ...prev, [slot]: 'salvando' }));
+    setSavingKeys(true);
+    setSaveResult(null);
     try {
-      const res = await saveAgentKey(slot, key);
-      setKeyInputs((prev) => ({ ...prev, [slot]: '' }));
-      onNotify('success', `Chave ${slot} salva`, res.message);
+      const res = await saveAgentKeys(keyInputs);
+      const savedSlots = res.results.filter((r) => r.saved).map((r) => r.slot);
+      setKeyInputs((prev) => {
+        const next = { ...prev };
+        for (const slot of savedSlots) next[slot] = '';
+        return next;
+      });
+      const allSaved = res.results.every((r) => r.saved);
+      setSaveResult({ ok: allSaved, text: res.message });
+      onNotify(allSaved ? 'success' : 'error', allSaved ? 'Chaves salvas' : 'Confira as chaves', res.message);
       await refreshStatus();
     } catch (err) {
-      onNotify('error', `Chave ${slot} não salva`, err instanceof Error ? err.message : 'Erro ao validar.');
+      const text = err instanceof Error ? err.message : 'Erro ao salvar as chaves.';
+      setSaveResult({ ok: false, text });
+      onNotify('error', 'Chaves não salvas', text);
+      await refreshStatus();
     } finally {
-      setKeyBusy((prev) => ({ ...prev, [slot]: '' }));
+      setSavingKeys(false);
     }
   };
 
@@ -350,14 +363,6 @@ export function AgentPanel({ onAfterCommand, onNotify }: AgentPanelProps) {
                     <button
                       type="button"
                       disabled={Boolean(busy)}
-                      onClick={() => void handleSaveKey(slot)}
-                      className="min-h-[42px] rounded-xl bg-[#1d4ed8] px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
-                    >
-                      {busy === 'salvando' ? 'Validando…' : 'Salvar'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(busy)}
                       onClick={() => void handleTestKey(slot)}
                       className="min-h-[42px] rounded-xl border border-[#24385f] bg-[#131f36] px-4 py-2 text-sm font-semibold text-[#d5e2f7] disabled:opacity-50"
                     >
@@ -377,6 +382,20 @@ export function AgentPanel({ onAfterCommand, onNotify }: AgentPanelProps) {
                 </div>
               );
             })}
+
+            <button
+              type="button"
+              disabled={savingKeys}
+              onClick={() => void handleSaveKeys()}
+              className="mt-4 min-h-[48px] w-full rounded-xl bg-[#1d4ed8] px-4 py-3 text-sm font-bold text-white disabled:opacity-50"
+            >
+              {savingKeys ? 'Salvando e validando…' : 'Salvar chaves'}
+            </button>
+            {saveResult ? (
+              <p className={`mt-3 rounded-xl border px-3 py-2.5 text-xs leading-relaxed sm:text-sm ${saveResult.ok ? 'border-[#3ddc84]/40 bg-[#0f2a1d] text-[#b9f4d2]' : 'border-red-400/40 bg-[#2a1010] text-red-200'}`}>
+                {saveResult.text}
+              </p>
+            ) : null}
 
             <p className="mt-4 text-xs leading-relaxed text-[#8aa0c7]">
               Como pegar a chave gratuita: abra o Google AI Studio → “Get API key” →
