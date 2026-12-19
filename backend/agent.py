@@ -56,6 +56,43 @@ def set_runtime_key(slot, key):
     _db.set_setting(f"gemini_key_{slot}", key)
 
 
+def save_key_verified(slot, key, transport=None):
+    """Valida e grava a chave, conferindo a leitura de volta do SQLite3.
+
+    Retorna dict por slot: {slot, saved, validation, message}.
+    Chave comprovadamente inválida NÃO é gravada. Falha inconclusiva
+    (cota/rede/modelo/erro) grava com aviso, para o agente tentar usar
+    e rotacionar — nunca descarta silenciosamente o que o usuário colou.
+    """
+    if slot not in (1, 2):
+        raise ValueError("Slot de chave inválido (use 1 ou 2).")
+    key = (key or "").strip()
+    if len(key) < 20 or len(key) > 200 or any(c.isspace() for c in key):
+        return {"slot": slot, "saved": False, "validation": "invalid",
+                "message": (f"Chave {slot} não salva: formato inválido. "
+                            "Cole a chave completa do Google AI Studio, "
+                            "sem espaços.")}
+    ok, message, kind = test_gemini_key(key, transport=transport)
+    if not ok and kind == "invalid":
+        return {"slot": slot, "saved": False, "validation": kind,
+                "message": f"Chave {slot} não salva. {message}"}
+    set_runtime_key(slot, key)
+    if _stored_key(slot) != key:
+        return {"slot": slot, "saved": False, "validation": "error",
+                "message": (f"Chave {slot} não confirmou a gravação no "
+                            "banco SQLite3. Tente salvar de novo; se "
+                            "persistir, o disco do servidor pode estar "
+                            "com problema.")}
+    if ok:
+        return {"slot": slot, "saved": True, "validation": "valid",
+                "message": f"Chave {slot} salva e validada. {message}"}
+    return {"slot": slot, "saved": True, "validation": kind,
+            "message": (f"Chave {slot} salva no banco, mas a validação "
+                        f"foi inconclusiva ({kind}): {message} O agente "
+                        "vai tentar usá-la e rotacionar para a outra "
+                        "chave se precisar.")}
+
+
 def remove_runtime_key(slot):
     if slot not in (1, 2):
         raise ValueError("Slot de chave inválido (use 1 ou 2).")
@@ -77,12 +114,22 @@ def keys_status():
 
 
 def test_gemini_key(key, transport=None):
-    """Chamada mínima real para validar a chave. Retorna (ok, mensagem)."""
+    """Chamada mínima real para validar a chave.
+
+    Retorna (ok, mensagem, tipo), tipo em: valid, invalid, quota,
+    network, model, error. Só "invalid" comprova chave ruim; os demais
+    são inconclusivos e não devem impedir salvar (bug corrigido em
+    2026-12-19: validação falhando por cota/rede descartava a chave).
+    """
     key = (key or "").strip()
     if not key:
-        return False, "Nenhuma chave informada."
+        return False, "Nenhuma chave informada.", "invalid"
     if transport is not None:
-        return transport(key)
+        result = transport(key)
+        if len(result) == 2:
+            ok, message = result
+            return ok, message, ("valid" if ok else "error")
+        return result
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{GEMINI_MODEL}:generateContent")
     payload = {"contents": [{"parts": [{"text": "Responda apenas: ok"}]}],
@@ -95,8 +142,8 @@ def test_gemini_key(key, transport=None):
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         if data.get("candidates"):
-            return True, f"Chave válida e modelo {GEMINI_MODEL} respondendo."
-        return False, "A API respondeu sem conteúdo; confira o modelo/chave."
+            return True, f"Chave válida e modelo {GEMINI_MODEL} respondendo.", "valid"
+        return False, "A API respondeu sem conteúdo; confira o modelo/chave.", "model"
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
@@ -105,13 +152,18 @@ def test_gemini_key(key, transport=None):
         except Exception:
             pass
         if exc.code == 429:
-            return False, "Chave reconhecida, mas sem cota no momento (429). " + detail
+            return False, "Sem cota no momento (429): a chave pode estar certa, mas o limite gratuito foi atingido. " + detail, "quota"
+        if exc.code == 404:
+            return False, f"Modelo {GEMINI_MODEL} não encontrado para esta chave (404). " + detail, "model"
         if exc.code in (400, 401, 403):
-            return False, "Chave inválida ou sem permissão para este modelo. " + detail
-        return False, f"Erro da API do Gemini (HTTP {exc.code}). {detail}"
+            lowered = detail.lower()
+            if "api key not valid" in lowered or "api_key_invalid" in lowered or exc.code == 401:
+                return False, "Chave inválida: o Google recusou esta chave. Confira se copiou a chave completa do AI Studio. " + detail, "invalid"
+            return False, "Chave sem permissão para este modelo/API. " + detail, "model"
+        return False, f"Erro da API do Gemini (HTTP {exc.code}). {detail}", "error"
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
-        return False, f"Falha de rede ao testar a chave: {reason}"
+        return False, f"Falha de rede ao testar a chave: {reason}", "network"
 
 AGENT_MAX_STEPS = max(1, min(int(os.environ.get("AGENT_MAX_STEPS", "12")), 25))
 AGENT_TIMEOUT_S = max(10, min(int(os.environ.get("AGENT_TIMEOUT_S", "90")), 240))

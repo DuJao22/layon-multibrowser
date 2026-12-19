@@ -656,31 +656,59 @@ def agent_keys_status():
 
 @app.post("/api/agent/keys")
 def agent_keys_save():
-    """Salva chave colada pelo usuário (só memória do servidor).
+    """Salva chaves coladas pelo usuário no SQLite3 (criptografadas).
 
-    Valida com chamada mínima real antes de guardar; chave inválida não
-    é armazenada. O valor nunca é logado nem devolvido.
+    Aceita lote {"keys": {"1": "...", "2": "..."}} (os dois slots de uma
+    vez, campo vazio é ignorado sem apagar o outro slot) e o formato
+    antigo {"slot": 1, "key": "..."}. Chave comprovadamente inválida
+    não é gravada e volta com erro claro; falha inconclusiva de
+    validação (cota/rede/modelo) grava com aviso. A gravação é
+    conferida lendo de volta do banco. Valor nunca logado/devolvido.
     """
     if _rate_limited(request.remote_addr or "unknown"):
         return jsonify({"error": "Muitas tentativas. Aguarde 1 minuto."}), 429
     data = request.get_json(silent=True) or {}
-    try:
-        slot = int(data.get("slot") or 0)
-    except (TypeError, ValueError):
-        return jsonify({"error": "Slot inválido (use 1 ou 2)."}), 400
-    key = str(data.get("key") or "")
-    ok, message = ai_agent.test_gemini_key(key)
-    if not ok:
-        log("error", f"Chave {slot} recusada na validação do Gemini.")
-        return jsonify({"error": message, "keys": ai_agent.keys_status()}), 400
-    try:
-        ai_agent.set_runtime_key(slot, key)
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-    log("info", f"Chave {slot} do Gemini salva pelo usuário (SQLite3 criptografado).")
-    return jsonify({"ok": True, "message": f"Chave {slot} salva e validada. {message}",
-                    "keys": ai_agent.keys_status(),
-                    "agent": ai_agent.agent_status()})
+    incoming = {}
+    raw_keys = data.get("keys")
+    if isinstance(raw_keys, dict):
+        for raw_slot, raw_key in raw_keys.items():
+            try:
+                slot = int(raw_slot)
+            except (TypeError, ValueError):
+                continue
+            if slot in (1, 2) and str(raw_key or "").strip():
+                incoming[slot] = str(raw_key)
+    elif data.get("slot") is not None:
+        try:
+            slot = int(data.get("slot") or 0)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Slot inválido (use 1 ou 2)."}), 400
+        if slot not in (1, 2):
+            return jsonify({"error": "Slot inválido (use 1 ou 2)."}), 400
+        incoming[slot] = str(data.get("key") or "")
+    if not incoming:
+        return jsonify({"error": "Cole pelo menos uma chave para salvar.",
+                        "keys": ai_agent.keys_status()}), 400
+    results = []
+    for slot in sorted(incoming):
+        result = ai_agent.save_key_verified(slot, incoming[slot])
+        results.append(result)
+        if result["saved"]:
+            log("info", f"Chave {slot} do Gemini salva pelo usuário "
+                        f"(SQLite3 criptografado, validação: "
+                        f"{result['validation']}).")
+        else:
+            log("error", f"Chave {slot} não salva "
+                         f"({result['validation']}).")
+    saved_any = any(r["saved"] for r in results)
+    message = " ".join(r["message"] for r in results)
+    payload = {"ok": saved_any, "message": message, "results": results,
+               "keys": ai_agent.keys_status(),
+               "agent": ai_agent.agent_status()}
+    if not saved_any:
+        payload["error"] = message
+        return jsonify(payload), 400
+    return jsonify(payload)
 
 
 @app.post("/api/agent/keys/test")
@@ -698,8 +726,8 @@ def agent_keys_test():
         key = ai_agent._stored_key(slot)
         if not key:
             return jsonify({"error": f"Nenhuma chave salva no slot {slot}."}), 404
-    ok, message = ai_agent.test_gemini_key(key)
-    return jsonify({"ok": ok, "message": message}), (200 if ok else 400)
+    ok, message, kind = ai_agent.test_gemini_key(key)
+    return jsonify({"ok": ok, "message": message, "validation": kind}), (200 if ok else 400)
 
 
 @app.delete("/api/agent/keys/<int:slot>")
