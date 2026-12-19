@@ -1,4 +1,4 @@
-import { Globe, ScrollText, SlidersHorizontal, X } from 'lucide-react';
+import { Bot, Globe, ScrollText, SlidersHorizontal, X } from 'lucide-react';
 import type { NavSection } from '../types/browser';
 
 interface SidebarProps {
@@ -17,6 +17,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'central', label: 'Central de navegadores', icon: Globe },
   { id: 'controles', label: 'Controles', icon: SlidersHorizontal },
+  { id: 'agente', label: 'Agente de IA', icon: Bot },
   { id: 'logs', label: 'Logs de eventos', icon: ScrollText },
 ];
 
