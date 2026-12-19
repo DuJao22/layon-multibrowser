@@ -11,6 +11,20 @@ services:
         value: "3"
       - key: DEFAULT_URL
         value: https://example.com
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      # Chave gratuita do Gemini (alternativa à engrenagem do painel,
+      # onde o usuário cola até 2 chaves em memória). Defina o valor
+      # somente no painel do Render; nunca neste arquivo.
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DATABASE_PATH
+        value: /app/data/multibrowser.db
+      # ENCRYPTION_KEY (opcional): material para criptografar as chaves
+      # no SQLite3. Sem ele, um segredo é gerado em arquivo separado.
+      # Defina somente no painel do Render, nunca neste arquivo.
+      - key: ENCRYPTION_KEY
+        sync: false
       # ADMIN_TOKEN (opcional): defina somente no painel do Render,
       # nunca neste arquivo. Se definido, ações de escrita exigem o
       # header X-Admin-Token.
