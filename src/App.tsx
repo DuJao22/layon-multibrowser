@@ -1,5 +1,6 @@
 import { Menu } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AgentPanel } from './components/AgentPanel';
 import { AlertDialog } from './components/AlertDialog';
 import { BrowserGrid } from './components/BrowserGrid';
 import { ControlsPanel } from './components/ControlsPanel';
@@ -139,6 +140,9 @@ export default function App() {
             maxSessions={mb.maxSessions}
             serverState={mb.serverState}
           />
+
+          {/* Agente de IA */}
+          <AgentPanel onAfterCommand={() => void mb.refreshAll(false)} onNotify={notify} />
 
           {/* 4. Central de navegadores */}
           <BrowserGrid
