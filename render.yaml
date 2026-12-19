@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: layon-multibrowser
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: MAX_SESSIONS
+        value: "3"
+      - key: DEFAULT_URL
+        value: https://example.com
+      # ADMIN_TOKEN (opcional): defina somente no painel do Render,
+      # nunca neste arquivo. Se definido, ações de escrita exigem o
+      # header X-Admin-Token.
