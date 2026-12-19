@@ -471,16 +471,38 @@ export async function fetchAgentStatus(): Promise<AgentStatus> {
   };
 }
 
-export async function saveAgentKey(
-  slot: number,
-  key: string,
-): Promise<{ message: string; keys: AgentKeysStatus }> {
+export interface SaveKeyResult {
+  slot: number;
+  saved: boolean;
+  validation: string;
+  message: string;
+}
+
+export async function saveAgentKeys(
+  keys: Record<number, string>,
+): Promise<{ message: string; results: SaveKeyResult[]; keys: AgentKeysStatus }> {
+  const payload: Record<string, string> = {};
+  for (const slot of [1, 2]) {
+    const value = (keys[slot] ?? '').trim();
+    if (value) payload[String(slot)] = value;
+  }
   const data = await requestJson<unknown>('/api/agent/keys', {
     method: 'POST',
-    body: JSON.stringify({ slot, key }),
+    body: JSON.stringify({ keys: payload }),
   });
   const rec = isRecord(data) ? data : {};
-  return { message: toStringOrEmpty(rec.message), keys: normalizeKeys(rec.keys) };
+  const rawResults = Array.isArray(rec.results) ? rec.results : [];
+  const results = rawResults.filter(isRecord).map((r) => ({
+    slot: toNumber(r.slot) ?? 0,
+    saved: r.saved === true,
+    validation: toStringOrEmpty(r.validation),
+    message: toStringOrEmpty(r.message),
+  }));
+  return {
+    message: toStringOrEmpty(rec.message),
+    results,
+    keys: normalizeKeys(rec.keys),
+  };
 }
 
 export async function testAgentKey(
