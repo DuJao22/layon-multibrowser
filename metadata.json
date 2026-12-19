@@ -1,0 +1,6 @@
+{
+  "name": "Layon MultiBrowser",
+  "description": "Central de navegadores na nuvem (MultiBrowser Cloud) para criar, abrir e gerenciar múltiplas sessões automaticamente via API Flask e Playwright.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
