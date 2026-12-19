@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+data/
+*.db
+*.db-wal
+*.db-shm
+.app_secret
+__pycache__/
