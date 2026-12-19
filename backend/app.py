@@ -14,6 +14,7 @@ Honestidade operacional:
 """
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -22,6 +23,10 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse, unquote
 
 from flask import Flask, jsonify, request, send_from_directory, Response
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import agent as ai_agent  # noqa: E402
+import db as app_db  # noqa: E402
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Frontend gerado pelo Google AI Studio fica na raiz do repo; o build
@@ -61,6 +66,10 @@ def log(level, message, session_id=None):
     }
     with _lock:
         _logs.append(entry)
+    try:
+        app_db.add_event_log(level, message, session_id)
+    except Exception:
+        pass  # log em memória continua valendo se o banco falhar
     return entry
 
 
@@ -219,6 +228,8 @@ def health():
         "active_sessions": active,
         "browser_running": bool(_browser and _browser.is_connected()),
         "default_url": DEFAULT_URL,
+        "agent": ai_agent.agent_status(),
+        "database": app_db.db_status(),
     })
 
 
@@ -328,8 +339,452 @@ def close_all():
 
 @app.get("/api/logs")
 def logs():
+    try:
+        persisted = app_db.list_event_logs(100)
+        if persisted:
+            return jsonify({"logs": persisted})
+    except Exception:
+        pass
     with _lock:
         return jsonify({"logs": list(_logs)[-100:]})
+
+
+@app.get("/api/agent/history")
+def agent_history():
+    try:
+        return jsonify({"history": app_db.list_agent_history(30)})
+    except Exception as exc:
+        return jsonify({"error": f"Falha ao ler histórico: {str(exc)[:200]}"}), 500
+
+
+# ---------------------------------------------------------------- agente IA
+_agent_lock = threading.Lock()
+_agent_running = {"active": False}
+_agent_rate = {}          # ip -> deque de timestamps
+_pending_actions = {}     # id -> {tool, args, description, expires}
+
+_SENSITIVE_RE = re.compile(
+    r"(excluir|deletar|apagar|remover conta|pagar|pagamento|comprar|checkout|"
+    r"finalizar compra|publicar|postar|enviar mensagem|enviar e-?mail|"
+    r"confirmar compra|assinar|transferir|pix)", re.I)
+_HUMAN_RE = re.compile(
+    r"(captcha|não sou um robô|nao sou um robo|código de verificação|"
+    r"codigo de verificacao|verifique sua identidade|confirme sua identidade|"
+    r"autenticação em dois fatores|autenticacao em dois fatores)", re.I)
+
+
+def _find_session(ref):
+    ref = str(ref or "").strip()
+    with _lock:
+        sessions = [s for s in _sessions.values() if s["status"] != "encerrado"]
+    for s in sessions:
+        if s["id"] == ref or s["name"].lower() == ref.lower():
+            return s
+    m = re.search(r"(\d+)$", ref)
+    if m:
+        for s in sessions:
+            if s["name"] == f"Browser {m.group(1)}":
+                return s
+    raise ValueError(f"Navegador '{ref}' não encontrado. Abertos: "
+                     + (", ".join(s["name"] for s in sessions) or "nenhum"))
+
+
+def _page_snapshot(session):
+    """Texto/elementos visíveis resumidos; roda na thread do navegador."""
+    page = session["_page"]
+    data = page.evaluate("""() => {
+      const visible = (el) => {
+        const r = el.getBoundingClientRect();
+        const st = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+      };
+      const text = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').slice(0, 6000);
+      const links = [...document.querySelectorAll('a[href]')].filter(visible).slice(0, 30)
+        .map(a => ({text: (a.innerText || '').trim().slice(0, 80), href: a.href}));
+      const buttons = [...document.querySelectorAll('button, [role=button], input[type=submit]')]
+        .filter(visible).slice(0, 30)
+        .map(b => (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().slice(0, 80))
+        .filter(Boolean);
+      const fields = [...document.querySelectorAll('input, textarea, select')].filter(visible).slice(0, 20)
+        .map(f => ({type: f.type || f.tagName.toLowerCase(),
+                    label: (f.getAttribute('aria-label') || f.placeholder || f.name || '').slice(0, 80)}));
+      return {text, links, buttons, fields,
+              has_password_field: !!document.querySelector('input[type=password]'),
+              has_captcha: !!document.querySelector('iframe[src*=\"captcha\"], .g-recaptcha, [class*=\"captcha\"]')};
+    }""")
+    return {
+        "session": session["name"], "status": session["status"],
+        "url": page.url, "title": _safe_title(page),
+        "text": data.get("text", ""), "links": data.get("links", []),
+        "buttons": data.get("buttons", []), "fields": data.get("fields", []),
+        "has_password_field": bool(data.get("has_password_field")),
+        "has_captcha": bool(data.get("has_captcha")),
+    }
+
+
+def _safe_title(page):
+    try:
+        return page.title() or ""
+    except Exception:
+        return ""
+
+
+def _check_human_gate(snapshot, action_desc):
+    if snapshot["has_captcha"] or _HUMAN_RE.search(snapshot["text"][:2000]):
+        raise ai_agent.HumanHandoff(
+            f"Parei em {snapshot['session']} ({snapshot['url']}): a página pede "
+            "CAPTCHA/verificação humana. Isso só você pode concluir na tela; "
+            "não burlo verificação. Depois de concluir, peça para continuar.")
+    if snapshot["has_password_field"] and action_desc in ("type_text", "click"):
+        raise ai_agent.HumanHandoff(
+            f"Parei em {snapshot['session']} ({snapshot['url']}): há campo de "
+            "senha/login. Digite suas credenciais você mesmo na tela segura; "
+            "nunca me passe senha pelo chat. Depois do login, peça para continuar.")
+
+
+def _tool_list_sessions(_args):
+    with _lock:
+        items = [_public(s) for s in _sessions.values() if s["status"] != "encerrado"]
+    return {"sessions": items, "max_sessions": MAX_SESSIONS}
+
+
+def _tool_create_browser(args):
+    url = validate_url(args.get("url") or DEFAULT_URL)
+    return {"session": _public(_run(_create_session, url))}
+
+
+def _tool_open_all(args):
+    url = validate_url(args.get("url") or DEFAULT_URL)
+    count = max(1, min(int(args.get("count") or MAX_SESSIONS), MAX_SESSIONS))
+    created, errors = [], []
+    for _ in range(count):
+        try:
+            created.append(_public(_run(_create_session, url)))
+        except Exception as exc:
+            errors.append(str(exc)[:300])
+            break
+    return {"created": created, "errors": errors, "max_sessions": MAX_SESSIONS}
+
+
+def _tool_navigate(args):
+    session = _find_session(args.get("session"))
+    url = validate_url(args.get("url") or "")
+    _run(_navigate, session, url)
+    return {"session": _public(session)}
+
+
+def _click_impl(session, text, selector):
+    page = session["_page"]
+    if selector:
+        if re.search(r"javascript:|<|>", selector):
+            raise ValueError("Seletor não permitido.")
+        page.locator(selector).first.click(timeout=10000)
+    elif text:
+        try:
+            page.get_by_role("button", name=text).first.click(timeout=5000)
+        except Exception:
+            try:
+                page.get_by_role("link", name=text).first.click(timeout=5000)
+            except Exception:
+                page.get_by_text(text, exact=False).first.click(timeout=5000)
+    else:
+        raise ValueError("Informe o texto do botão/link ou um seletor.")
+    page.wait_for_timeout(1200)
+    session["url"] = page.url
+    session["title"] = _safe_title(page)
+    return {"session": session["name"], "url": session["url"], "title": session["title"]}
+
+
+def _tool_click(args, confirmed=False):
+    session = _find_session(args.get("session"))
+    target = str(args.get("text") or args.get("selector") or "")
+    snapshot = _run(_page_snapshot, session)
+    _check_human_gate(snapshot, "click")
+    if not confirmed and _SENSITIVE_RE.search(target):
+        raise ai_agent.NeedsConfirmation(
+            f"Confirmação necessária: clicar em '{target}' no {session['name']} "
+            f"({snapshot['url']}) pode pagar/publicar/enviar/excluir algo. "
+            "Confirme no painel para eu executar.", "click", args)
+    result = _run(_click_impl, session, args.get("text"), args.get("selector"))
+    log("info", f"Agente clicou em '{target[:80]}' no {session['name']}.", session["id"])
+    return result
+
+
+def _type_impl(session, text, label, selector, submit):
+    page = session["_page"]
+    if selector:
+        if re.search(r"javascript:|<|>", selector):
+            raise ValueError("Seletor não permitido.")
+        field = page.locator(selector).first
+    elif label:
+        try:
+            field = page.get_by_label(label).first
+            field.wait_for(timeout=3000)
+        except Exception:
+            field = page.get_by_placeholder(label).first
+    else:
+        field = page.locator("input[type=search], input[type=text], textarea").first
+    field_type = (field.get_attribute("type") or "").lower()
+    if field_type == "password":
+        raise ai_agent.HumanHandoff(
+            "Campo de senha detectado: digite você mesmo na tela segura. "
+            "Nunca me passe senha pelo chat.")
+    field.click(timeout=5000)
+    field.fill(text, timeout=5000)
+    if submit:
+        field.press("Enter")
+        page.wait_for_timeout(1800)
+    session["url"] = page.url
+    session["title"] = _safe_title(page)
+    return {"session": session["name"], "url": session["url"],
+            "title": session["title"], "typed_chars": len(text)}
+
+
+def _tool_type_text(args, confirmed=False):
+    session = _find_session(args.get("session"))
+    text = str(args.get("text") or "")
+    if not text:
+        raise ValueError("Texto vazio.")
+    if len(text) > 2000:
+        raise ValueError("Texto longo demais para digitar.")
+    snapshot = _run(_page_snapshot, session)
+    _check_human_gate(snapshot, "type_text")
+    label = str(args.get("label") or args.get("selector") or "")
+    if not confirmed and _SENSITIVE_RE.search(label):
+        raise ai_agent.NeedsConfirmation(
+            f"Confirmação necessária: digitar no campo '{label}' do "
+            f"{session['name']} pode envolver pagamento/envio. Confirme no painel.",
+            "type_text", args)
+    result = _run(_type_impl, session, text, args.get("label"),
+                  args.get("selector"), bool(args.get("submit")))
+    # Nunca logar o texto digitado (pode ser dado pessoal).
+    log("info", f"Agente digitou {len(text)} caracteres no {session['name']}.", session["id"])
+    return result
+
+
+def _tool_scroll(args):
+    session = _find_session(args.get("session"))
+    amount = max(100, min(int(args.get("amount") or 800), 5000))
+    delta = amount if str(args.get("direction", "down")).lower() != "up" else -amount
+    _run(lambda: session["_page"].evaluate(f"window.scrollBy(0, {delta})"))
+    return {"session": session["name"], "scrolled_px": delta, "url": session["url"]}
+
+
+def _tool_extract(args):
+    session = _find_session(args.get("session"))
+    snapshot = _run(_page_snapshot, session)
+    if snapshot["has_captcha"] or _HUMAN_RE.search(snapshot["text"][:2000]):
+        snapshot["human_gate"] = ("Página pede CAPTCHA/verificação humana; "
+                                  "o usuário precisa concluir na tela.")
+    return snapshot
+
+
+def _tool_screenshot(args):
+    session = _find_session(args.get("session"))
+    png = _run(lambda: session["_page"].screenshot(type="png"))
+    return {"session": session["name"], "url": session["url"],
+            "title": session["title"], "screenshot_bytes": len(png),
+            "note": "Captura atualizada no card do painel."}
+
+
+def _tool_close_browser(args):
+    session = _find_session(args.get("session"))
+    _run(_close_session, session)
+    with _lock:
+        _sessions.pop(session["id"], None)
+    return {"closed": session["name"]}
+
+
+def _tool_close_all(_args):
+    with _lock:
+        targets = [s for s in _sessions.values() if s["status"] != "encerrado"]
+    for session in targets:
+        _run(_close_session, session)
+        with _lock:
+            _sessions.pop(session["id"], None)
+    return {"closed": len(targets)}
+
+
+AGENT_TOOLS = {
+    "list_sessions": _tool_list_sessions,
+    "create_browser": _tool_create_browser,
+    "open_all": _tool_open_all,
+    "navigate": _tool_navigate,
+    "click": _tool_click,
+    "type_text": _tool_type_text,
+    "scroll": _tool_scroll,
+    "extract_page": _tool_extract,
+    "screenshot": _tool_screenshot,
+    "close_browser": _tool_close_browser,
+    "close_all": _tool_close_all,
+}
+
+
+def _agent_context():
+    with _lock:
+        items = [_public(s) for s in _sessions.values() if s["status"] != "encerrado"]
+    lines = [f"Limite de navegadores simultâneos: {MAX_SESSIONS}. "
+             f"Abertos agora: {len(items)}."]
+    for s in items:
+        lines.append(f"- {s['name']} [{s['status']}] {s['url']} título: {s['title']}")
+    return "\n".join(lines)
+
+
+def _rate_limited(ip):
+    now = time.time()
+    with _lock:
+        hits = _agent_rate.setdefault(ip, deque())
+        while hits and now - hits[0] > 60:
+            hits.popleft()
+        if len(hits) >= 6:
+            return True
+        hits.append(now)
+        return False
+
+
+@app.get("/api/agent/status")
+def agent_status():
+    status = ai_agent.agent_status()
+    status["running"] = _agent_running["active"]
+    return jsonify(status)
+
+
+@app.get("/api/agent/keys")
+def agent_keys_status():
+    return jsonify(ai_agent.keys_status())
+
+
+@app.post("/api/agent/keys")
+def agent_keys_save():
+    """Salva chave colada pelo usuário (só memória do servidor).
+
+    Valida com chamada mínima real antes de guardar; chave inválida não
+    é armazenada. O valor nunca é logado nem devolvido.
+    """
+    if _rate_limited(request.remote_addr or "unknown"):
+        return jsonify({"error": "Muitas tentativas. Aguarde 1 minuto."}), 429
+    data = request.get_json(silent=True) or {}
+    try:
+        slot = int(data.get("slot") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Slot inválido (use 1 ou 2)."}), 400
+    key = str(data.get("key") or "")
+    ok, message = ai_agent.test_gemini_key(key)
+    if not ok:
+        log("error", f"Chave {slot} recusada na validação do Gemini.")
+        return jsonify({"error": message, "keys": ai_agent.keys_status()}), 400
+    try:
+        ai_agent.set_runtime_key(slot, key)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    log("info", f"Chave {slot} do Gemini salva pelo usuário (SQLite3 criptografado).")
+    return jsonify({"ok": True, "message": f"Chave {slot} salva e validada. {message}",
+                    "keys": ai_agent.keys_status(),
+                    "agent": ai_agent.agent_status()})
+
+
+@app.post("/api/agent/keys/test")
+def agent_keys_test():
+    if _rate_limited(request.remote_addr or "unknown"):
+        return jsonify({"error": "Muitas tentativas. Aguarde 1 minuto."}), 429
+    data = request.get_json(silent=True) or {}
+    key = str(data.get("key") or "")
+    if not key and data.get("slot"):
+        # Testa a chave já salva no slot, sem devolvê-la ao frontend.
+        try:
+            slot = int(data["slot"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "Slot inválido (use 1 ou 2)."}), 400
+        key = ai_agent._stored_key(slot)
+        if not key:
+            return jsonify({"error": f"Nenhuma chave salva no slot {slot}."}), 404
+    ok, message = ai_agent.test_gemini_key(key)
+    return jsonify({"ok": ok, "message": message}), (200 if ok else 400)
+
+
+@app.delete("/api/agent/keys/<int:slot>")
+def agent_keys_remove(slot):
+    try:
+        ai_agent.remove_runtime_key(slot)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    log("info", f"Chave {slot} do Gemini removida pelo usuário.")
+    return jsonify({"ok": True, "keys": ai_agent.keys_status(),
+                    "agent": ai_agent.agent_status()})
+
+
+@app.post("/api/agent/command")
+def agent_command():
+    if _rate_limited(request.remote_addr or "unknown"):
+        return jsonify({"error": "Muitos comandos em pouco tempo. Aguarde 1 minuto."}), 429
+    data = request.get_json(silent=True) or {}
+    command = str(data.get("command") or "").strip()
+    if not command:
+        return jsonify({"error": "Escreva um comando para o agente."}), 400
+    if len(command) > 2000:
+        return jsonify({"error": "Comando longo demais (máx. 2000 caracteres)."}), 400
+    with _agent_lock:
+        if _agent_running["active"]:
+            return jsonify({"error": "O agente já está executando um comando. Aguarde terminar."}), 409
+        _agent_running["active"] = True
+    try:
+        log("info", f"Comando ao agente: {command[:160]}")
+        result = ai_agent.run_agent(command, AGENT_TOOLS, _agent_context(), log)
+    except RuntimeError as exc:
+        log("error", f"Agente: {exc}")
+        return jsonify({"status": "error", "reply": str(exc), "actions": []}), 502
+    except Exception as exc:
+        log("error", f"Agente falhou: {exc}")
+        return jsonify({"status": "error",
+                        "reply": f"Falha ao executar o comando: {str(exc)[:300]}",
+                        "actions": []}), 500
+    finally:
+        with _agent_lock:
+            _agent_running["active"] = False
+    try:
+        app_db.add_agent_history(command, result.get("status", ""),
+                                 result.get("mode", ""), result.get("reply", ""),
+                                 result.get("actions", []))
+    except Exception:
+        pass
+    if result.get("status") == "needs_confirmation" and result.get("pending"):
+        pending_id = uuid.uuid4().hex[:12]
+        with _lock:
+            _pending_actions[pending_id] = {
+                **result["pending"], "expires": time.time() + 600}
+        result["pending"] = {"id": pending_id,
+                             "description": result["pending"]["description"]}
+    result["agent"] = ai_agent.agent_status()
+    return jsonify(result)
+
+
+@app.post("/api/agent/confirm")
+def agent_confirm():
+    data = request.get_json(silent=True) or {}
+    pending_id = str(data.get("pending_id") or "")
+    with _lock:
+        pending = _pending_actions.pop(pending_id, None)
+    if not pending or pending["expires"] < time.time():
+        return jsonify({"error": "Confirmação expirada ou não encontrada. Peça o comando de novo."}), 404
+    tool, args = pending["tool"], pending["args"]
+    try:
+        if tool == "click":
+            result = _tool_click(args, confirmed=True)
+        elif tool == "type_text":
+            result = _tool_type_text(args, confirmed=True)
+        else:
+            result = AGENT_TOOLS[tool](args)
+    except ai_agent.HumanHandoff as exc:
+        return jsonify({"status": "human_handoff", "reply": str(exc), "actions": []})
+    except Exception as exc:
+        return jsonify({"status": "error",
+                        "reply": f"Falha ao executar a ação confirmada: {str(exc)[:300]}",
+                        "actions": []}), 500
+    log("info", f"Ação confirmada pelo usuário executada: {tool}.")
+    return jsonify({"status": "ok", "mode": "confirmado",
+                    "reply": f"Ação confirmada e executada: {tool} → "
+                             f"{str(result)[:400]}",
+                    "actions": [{"tool": tool, "args": args, "result": result}]})
 
 
 # ---------------------------------------------------------------- frontend
@@ -353,6 +808,10 @@ def static_files(path):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "5000"))
+    try:
+        app_db.connect()
+    except Exception as exc:
+        print(f"Aviso: SQLite3 indisponível na subida: {exc}")
     log("info", f"Layon MultiBrowser subindo na porta {port} "
                 f"(limite {MAX_SESSIONS} sessões).")
     app.run(host="0.0.0.0", port=port)
